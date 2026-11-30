@@ -25,7 +25,7 @@ jobs:
                   # Neither commands nor raw logs are printed: credentials and archive URLs stay private.
                   report['failedCommand']=pathlib.Path(args[0]).name
                   report['exitCode']=r.returncode
-                  safe='\n'.join(line for line in r.stdout.splitlines() if any(s in line.lower() for s in ['error:', 'error itms','validation failed','invalid signature','no profiles','certificate','export succeeded']))[-5000:]
+                  safe='\n'.join(line for line in r.stdout.splitlines() if any(s in line.lower() for s in ['security:', 'error:', 'error itms','validation failed','invalid signature','no profiles','certificate','export succeeded']))[-5000:]
                   for value in [c.get('archiveUrl',''),c.get('apiPrivateKey','')]:
                       if value:safe=safe.replace(value,'[REDACTED]')
                   print(safe)
@@ -42,7 +42,7 @@ jobs:
                       unsigned=z.read(name)
                   assert hashlib.sha256(unsigned).hexdigest()==c['archiveSha256'],'Archive integrity mismatch'
                   (root/'unsigned.zip').write_bytes(unsigned)
-                  zipfile.ZipFile(root/'unsigned.zip').extractall(root)
+                  run(['unzip','-q',str(root/'unsigned.zip'),'-d',str(root)])
                   archive=root/'PORTADOR.xcarchive';app=archive/'Products/Applications'/c['appFolder'];watch=next((app/'Watch').glob('*.app'))
                   info=plistlib.loads((app/'Info.plist').read_bytes());assert info['CFBundleIdentifier']==c['bundleId'] and info['CFBundleVersion']==c['existingBuild']
                   run(['security','create-keychain','-p',password,str(keychain)])
@@ -88,3 +88,4 @@ jobs:
                   subprocess.run(['security','delete-keychain',str(keychain)],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
                   print('Temporary runner signing files cleaned',flush=True)
           PY
+
