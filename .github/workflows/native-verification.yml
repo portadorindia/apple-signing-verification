@@ -1,0 +1,90 @@
+name: Apple-native signing and upload verification
+on:
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: one-off-apple-signing-verification
+  cancel-in-progress: false
+jobs:
+  verify:
+    if: github.actor == github.repository_owner
+    runs-on: xcode-27
+    timeout-minutes: 15
+    steps:
+      - name: Verify signing and Apple upload using temporary encrypted configuration
+        env:
+          VERIFICATION_CONFIG: ${{ secrets.VERIFICATION_CONFIG }}
+        run: |
+          python3 - <<'PY'
+          import os,json,pathlib,tempfile,subprocess,base64,plistlib,secrets,zipfile,hashlib,urllib.request
+          c=json.loads(os.environ.pop('VERIFICATION_CONFIG'))
+          report={}
+          def run(args,env=None,timeout=240):
+              r=subprocess.run(args,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,env=env,timeout=timeout)
+              if r.returncode:
+                  # Neither commands nor raw logs are printed: credentials and archive URLs stay private.
+                  report['failedCommand']=pathlib.Path(args[0]).name
+                  report['exitCode']=r.returncode
+                  safe='\n'.join(line for line in r.stdout.splitlines() if any(s in line.lower() for s in ['error:', 'error itms','validation failed','invalid signature','no profiles','certificate','export succeeded']))[-5000:]
+                  for value in [c.get('archiveUrl',''),c.get('apiPrivateKey','')]:
+                      if value:safe=safe.replace(value,'[REDACTED]')
+                  print(safe)
+                  raise RuntimeError('Apple-native verification command failed')
+              return r.stdout
+          with tempfile.TemporaryDirectory(prefix='apple-verify-') as folder:
+              root=pathlib.Path(folder);keychain=root/'temporary.keychain-db';password=secrets.token_urlsafe(24)
+              try:
+                  archiveZip=root/'archive.zip'
+                  with urllib.request.urlopen(c['archiveUrl'],timeout=90) as response:archiveZip.write_bytes(response.read())
+                  assert hashlib.sha256(archiveZip.read_bytes()).hexdigest()==c['artifactSha256'],'Artifact integrity mismatch'
+                  with zipfile.ZipFile(archiveZip) as z:
+                      name=next(n for n in z.namelist() if n.endswith('/PORTADOR-build20-unsigned.zip'))
+                      unsigned=z.read(name)
+                  assert hashlib.sha256(unsigned).hexdigest()==c['archiveSha256'],'Archive integrity mismatch'
+                  (root/'unsigned.zip').write_bytes(unsigned)
+                  zipfile.ZipFile(root/'unsigned.zip').extractall(root)
+                  archive=root/'PORTADOR.xcarchive';app=archive/'Products/Applications'/c['appFolder'];watch=next((app/'Watch').glob('*.app'))
+                  info=plistlib.loads((app/'Info.plist').read_bytes());assert info['CFBundleIdentifier']==c['bundleId'] and info['CFBundleVersion']==c['existingBuild']
+                  run(['security','create-keychain','-p',password,str(keychain)])
+                  run(['security','unlock-keychain','-p',password,str(keychain)])
+                  run(['security','set-keychain-settings','-lut','1800',str(keychain)])
+                  run(['security','list-keychains','-d','user','-s',str(keychain)])
+                  p12=root/'identity.p12';p12.write_bytes(base64.b64decode(c['p12']))
+                  run(['security','import',str(p12),'-k',str(keychain),'-P',c['p12Password'],'-T','/usr/bin/codesign','-T','/usr/bin/security'])
+                  run(['security','set-key-partition-list','-S','apple-tool:,apple:','-s','-k',password,str(keychain)])
+                  profiles={};profileDir=pathlib.Path.home()/'Library/MobileDevice/Provisioning Profiles';profileDir.mkdir(parents=True,exist_ok=True)
+                  for p in c['profiles']:
+                      (profileDir/(p['id']+'.mobileprovision')).write_bytes(base64.b64decode(p['content']))
+                      profiles[p['bundle']]=p['name']
+                  options={'method':'app-store-connect','destination':'export','teamID':c['teamId'],'signingStyle':'manual','signingCertificate':'Apple Distribution','provisioningProfiles':profiles,'testFlightInternalTestingOnly':True,'manageAppVersionAndBuildNumber':False,'uploadSymbols':False}
+                  optionsFile=root/'export.plist';optionsFile.write_bytes(plistlib.dumps(options))
+                  def export(label):
+                      dest=root/label
+                      run(['xcodebuild','-exportArchive','-archivePath',str(archive),'-exportPath',str(dest),'-exportOptionsPlist',str(optionsFile)],timeout=360)
+                      ipa=next(dest.glob('*.ipa'));unpacked=root/(label+'-unpacked');zipfile.ZipFile(ipa).extractall(unpacked)
+                      exported=next((unpacked/'Payload').glob('*.app'))
+                      run(['codesign','--verify','--deep','--strict','--verbose=2',str(exported)])
+                      run(['codesign','--verify','--strict','--verbose=2',str(next((exported/'Watch').glob('*.app')))])
+                      return ipa
+                  export('existing-build-verification')
+                  report.update({'existingBuildNativeExportPassed':True,'iPhoneCodesignPassed':True,'watchCodesignPassed':True})
+                  print(json.dumps(report),flush=True)
+                  # Apple requires a new build number for a fresh accepted upload. Existing TestFlight build is untouched.
+                  for bundle in [app,watch]:
+                      path=bundle/'Info.plist';p=plistlib.loads(path.read_bytes());p['CFBundleVersion']=c['verificationBuild'];path.write_bytes(plistlib.dumps(p))
+                  archiveInfo=archive/'Info.plist';p=plistlib.loads(archiveInfo.read_bytes());p['ApplicationProperties']['CFBundleVersion']=c['verificationBuild'];archiveInfo.write_bytes(plistlib.dumps(p))
+                  ipa=export('upload-verification')
+                  report['verificationBuildNativeExportPassed']=True
+                  keyDir=root/'private_keys';keyDir.mkdir(mode=0o700)
+                  keyFile=keyDir/('AuthKey_'+c['apiKeyId']+'.p8');keyFile.write_text(c['apiPrivateKey']);keyFile.chmod(0o600)
+                  env={**os.environ,'API_PRIVATE_KEYS_DIR':str(keyDir)}
+                  common=['-f',str(ipa),'-t','ios','--apiKey',c['apiKeyId'],'--apiIssuer',c['issuerId'],'--output-format','json']
+                  run(['xcrun','altool','--validate-app']+common,env=env,timeout=600)
+                  report['appleValidationPassed']=True;print(json.dumps(report),flush=True)
+                  run(['xcrun','altool','--upload-app']+common,env=env,timeout=600)
+                  report.update({'appleUploadPassed':True,'verificationBuild':c['verificationBuild'],'existingTestFlightBuildChanged':False})
+                  print('APPLE_NATIVE_VERIFICATION_RESULT '+json.dumps(report),flush=True)
+              finally:
+                  subprocess.run(['security','delete-keychain',str(keychain)],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+                  print('Temporary runner signing files cleaned',flush=True)
+          PY
