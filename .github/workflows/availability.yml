@@ -1,0 +1,16 @@
+name: Free Apple-native runner availability
+on:
+  workflow_dispatch:
+  push:
+    paths: [.github/workflows/availability.yml]
+permissions: {}
+jobs:
+  availability:
+    runs-on: xcode-27
+    timeout-minutes: 2
+    steps:
+      - name: Check Apple native tools
+        run: |
+          xcodebuild -version
+          codesign --version
+          xcrun --find altool
